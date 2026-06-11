@@ -30,6 +30,8 @@ import type { BettingState, Game, GameDraft } from "@/types/betting"
 
 type SyncStatus = "loading" | "saving" | "saved" | "error"
 
+const legacyStorageKey = "aposta-acumulada-cascata:v1"
+
 function createId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
 }
@@ -46,6 +48,55 @@ function createGame(game?: Partial<Game | GameDraft>): Game {
     odd: game?.odd ?? "",
     placar: game?.placar ?? "",
     status: normalizeGameStatus(game?.status),
+  }
+}
+
+function readLegacyState(): BettingState | null {
+  try {
+    const stored = localStorage.getItem(legacyStorageKey)
+
+    if (!stored) {
+      return null
+    }
+
+    const parsed = JSON.parse(stored) as Partial<BettingState>
+    const state = {
+      initialInput: typeof parsed.initialInput === "string" ? parsed.initialInput : "",
+      games: Array.isArray(parsed.games) ? parsed.games.map((game) => createGame(game)) : [],
+    }
+
+    return state.initialInput.trim() || state.games.length ? state : null
+  } catch {
+    return null
+  }
+}
+
+function mergeLegacyState(remoteState: BettingState, legacyState: BettingState | null) {
+  if (!legacyState) {
+    return { state: remoteState, migrated: false }
+  }
+
+  const gamesById = new Map(remoteState.games.map((game) => [game.id, game]))
+  let migrated = false
+
+  for (const legacyGame of legacyState.games) {
+    if (!gamesById.has(legacyGame.id)) {
+      gamesById.set(legacyGame.id, legacyGame)
+      migrated = true
+    }
+  }
+
+  const initialInput = remoteState.initialInput.trim()
+    ? remoteState.initialInput
+    : legacyState.initialInput
+  migrated ||= initialInput !== remoteState.initialInput
+
+  return {
+    state: {
+      initialInput,
+      games: Array.from(gamesById.values()),
+    },
+    migrated,
   }
 }
 
@@ -93,11 +144,35 @@ function App() {
     async function hydrateState() {
       try {
         const remoteState = await loadRemoteState()
-        const normalizedState: BettingState = {
+        const normalizedRemoteState: BettingState = {
           initialInput: remoteState.initialInput,
           games: remoteState.games.map((game) => createGame(game)),
         }
-        const snapshot = JSON.stringify(normalizedState)
+        const legacyState = readLegacyState()
+        const mergedState = mergeLegacyState(normalizedRemoteState, legacyState)
+        let normalizedState = mergedState.state
+        let snapshot = JSON.stringify(normalizedState)
+        let nextSyncStatus: SyncStatus = "saved"
+        let nextSyncMessage = "Salvo no Neon"
+
+        if (mergedState.migrated) {
+          try {
+            const savedState = await saveRemoteState(mergedState.state)
+            normalizedState = {
+              initialInput: savedState.initialInput,
+              games: savedState.games.map((game) => createGame(game)),
+            }
+            snapshot = JSON.stringify(normalizedState)
+            nextSyncMessage = "Migrado para Neon"
+            localStorage.removeItem(legacyStorageKey)
+          } catch {
+            snapshot = JSON.stringify(normalizedRemoteState)
+            nextSyncStatus = "error"
+            nextSyncMessage = "Falha ao migrar"
+          }
+        } else if (legacyState) {
+          localStorage.removeItem(legacyStorageKey)
+        }
 
         if (!isMounted) {
           return
@@ -107,8 +182,8 @@ function App() {
         setGames(normalizedState.games)
         setLastSavedSnapshot(snapshot)
         latestSnapshotRef.current = snapshot
-        setSyncStatus("saved")
-        setSyncMessage("Salvo no Neon")
+        setSyncStatus(nextSyncStatus)
+        setSyncMessage(nextSyncMessage)
         setHasLoadedRemote(true)
       } catch {
         if (!isMounted) {
