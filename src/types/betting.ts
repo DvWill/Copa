@@ -38,3 +38,8 @@ export type CascadeSummary = {
   ticketStatus: "empty" | "open" | "lost" | "won"
   rows: CascadeRow[]
 }
+
+export type BettingState = {
+  initialInput: string
+  games: Game[]
+}

@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useState } from "react"
-import { Activity, BadgeCheck, CalendarClock, ShieldAlert, ShieldCheck, Trophy } from "lucide-react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  Activity,
+  BadgeCheck,
+  CalendarClock,
+  Cloud,
+  CloudOff,
+  LoaderCircle,
+  ShieldAlert,
+  ShieldCheck,
+  Trophy,
+} from "lucide-react"
 
 import { BettingTable } from "@/components/BettingTable"
 import { CurrencyInput } from "@/components/CurrencyInput"
@@ -15,14 +25,10 @@ import {
   parseCurrency,
   sortGamesByDateTime,
 } from "@/lib/betting"
-import type { Game, GameDraft } from "@/types/betting"
+import { loadRemoteState, saveRemoteState } from "@/lib/remoteState"
+import type { BettingState, Game, GameDraft } from "@/types/betting"
 
-const storageKey = "aposta-acumulada-cascata:v1"
-
-type StoredState = {
-  initialInput: string
-  games: Game[]
-}
+type SyncStatus = "loading" | "saving" | "saved" | "error"
 
 function createId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
@@ -43,29 +49,14 @@ function createGame(game?: Partial<Game | GameDraft>): Game {
   }
 }
 
-function readStoredState(): StoredState {
-  try {
-    const stored = localStorage.getItem(storageKey)
-
-    if (!stored) {
-      return { initialInput: "", games: [] }
-    }
-
-    const parsed = JSON.parse(stored) as Partial<StoredState>
-
-    return {
-      initialInput: typeof parsed.initialInput === "string" ? parsed.initialInput : "",
-      games: Array.isArray(parsed.games) ? parsed.games.map((game) => createGame(game)) : [],
-    }
-  } catch {
-    return { initialInput: "", games: [] }
-  }
-}
-
 function App() {
-  const [storedState] = useState(readStoredState)
-  const [initialInput, setInitialInput] = useState(storedState.initialInput)
-  const [games, setGames] = useState<Game[]>(storedState.games)
+  const [initialInput, setInitialInput] = useState("")
+  const [games, setGames] = useState<Game[]>([])
+  const [hasLoadedRemote, setHasLoadedRemote] = useState(false)
+  const [lastSavedSnapshot, setLastSavedSnapshot] = useState("")
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("loading")
+  const [syncMessage, setSyncMessage] = useState("Carregando Neon")
+  const latestSnapshotRef = useRef("")
 
   const summary = useMemo(
     () => calculateCascade(parseCurrency(initialInput), games),
@@ -97,13 +88,89 @@ function App() {
   const StatusIcon = statusMeta.icon
 
   useEffect(() => {
-    if (!initialInput.trim() && games.length === 0) {
-      localStorage.removeItem(storageKey)
+    let isMounted = true
+
+    async function hydrateState() {
+      try {
+        const remoteState = await loadRemoteState()
+        const normalizedState: BettingState = {
+          initialInput: remoteState.initialInput,
+          games: remoteState.games.map((game) => createGame(game)),
+        }
+        const snapshot = JSON.stringify(normalizedState)
+
+        if (!isMounted) {
+          return
+        }
+
+        setInitialInput(normalizedState.initialInput)
+        setGames(normalizedState.games)
+        setLastSavedSnapshot(snapshot)
+        latestSnapshotRef.current = snapshot
+        setSyncStatus("saved")
+        setSyncMessage("Salvo no Neon")
+        setHasLoadedRemote(true)
+      } catch {
+        if (!isMounted) {
+          return
+        }
+
+        const snapshot = JSON.stringify({ initialInput: "", games: [] })
+
+        setLastSavedSnapshot(snapshot)
+        latestSnapshotRef.current = snapshot
+        setSyncStatus("error")
+        setSyncMessage("Configure DATABASE_URL na Vercel")
+        setHasLoadedRemote(true)
+      }
+    }
+
+    void hydrateState()
+
+    return () => {
+      isMounted = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!hasLoadedRemote) {
       return
     }
 
-    localStorage.setItem(storageKey, JSON.stringify({ initialInput, games }))
-  }, [initialInput, games])
+    const state: BettingState = { initialInput, games }
+    const snapshot = JSON.stringify(state)
+    latestSnapshotRef.current = snapshot
+
+    if (snapshot === lastSavedSnapshot) {
+      return
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      setSyncStatus("saving")
+      setSyncMessage("Salvando no Neon")
+
+      saveRemoteState(state)
+        .then((savedState) => {
+          if (latestSnapshotRef.current !== snapshot) {
+            return
+          }
+
+          setLastSavedSnapshot(JSON.stringify(savedState))
+          setSyncStatus("saved")
+          setSyncMessage("Salvo no Neon")
+        })
+        .catch(() => {
+          if (latestSnapshotRef.current !== snapshot) {
+            return
+          }
+
+          setSyncStatus("error")
+          setSyncMessage("Falha ao salvar")
+        })
+    }, 600)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [games, hasLoadedRemote, initialInput, lastSavedSnapshot])
 
   function handleAddGame() {
     setGames((currentGames) => [...currentGames, createGame()])
@@ -123,7 +190,6 @@ function App() {
   }
 
   function handleClearAll() {
-    localStorage.removeItem(storageKey)
     setInitialInput("")
     setGames([])
   }
@@ -141,6 +207,30 @@ function App() {
   function handleRemoveGame(id: string) {
     setGames((currentGames) => currentGames.filter((game) => game.id !== id))
   }
+
+  const syncMeta = {
+    loading: {
+      icon: LoaderCircle,
+      className: "border-blue-200 bg-blue-50 text-blue-700",
+      iconClassName: "animate-spin",
+    },
+    saving: {
+      icon: LoaderCircle,
+      className: "border-blue-200 bg-blue-50 text-blue-700",
+      iconClassName: "animate-spin",
+    },
+    saved: {
+      icon: Cloud,
+      className: "border-emerald-200 bg-emerald-50 text-emerald-700",
+      iconClassName: "",
+    },
+    error: {
+      icon: CloudOff,
+      className: "border-red-200 bg-red-50 text-red-700",
+      iconClassName: "",
+    },
+  }[syncStatus]
+  const SyncIcon = syncMeta.icon
 
   return (
     <TooltipProvider>
@@ -160,6 +250,13 @@ function App() {
                   >
                     <StatusIcon className="size-3.5" />
                     {statusMeta.label}
+                  </Badge>
+                  <Badge
+                    variant="outline"
+                    className={`h-6 rounded-lg px-2.5 ${syncMeta.className}`}
+                  >
+                    <SyncIcon className={`size-3.5 ${syncMeta.iconClassName}`} />
+                    {syncMessage}
                   </Badge>
                 </div>
 
