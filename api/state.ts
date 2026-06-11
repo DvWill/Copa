@@ -10,11 +10,21 @@ const maxBodySize = 1024 * 1024
 let sqlClient: ReturnType<typeof neon> | null = null
 let schemaPromise: Promise<void> | null = null
 
+function getDatabaseUrl() {
+  return (
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    process.env.POSTGRES_URL_NON_POOLING ||
+    ""
+  )
+}
+
 function getSql() {
-  const databaseUrl = process.env.DATABASE_URL
+  const databaseUrl = getDatabaseUrl()
 
   if (!databaseUrl) {
-    throw new Error("DATABASE_URL não configurada.")
+    throw new Error("Configure DATABASE_URL na Vercel.")
   }
 
   sqlClient ??= neon(databaseUrl)
@@ -85,7 +95,7 @@ async function readBody(request: IncomingMessage) {
     body += chunk
 
     if (body.length > maxBodySize) {
-      throw new Error("Corpo da requisição muito grande.")
+      throw new Error("Corpo da requisicao muito grande.")
     }
   }
 
@@ -149,10 +159,10 @@ export default async function handler(request: IncomingMessage, response: Server
       return
     }
 
-    sendJson(response, 405, { error: "Método não permitido." })
+    sendJson(response, 405, { error: "Metodo nao permitido." })
   } catch (error) {
     const message = error instanceof Error ? error.message : "Erro inesperado."
-    const statusCode = message === "Corpo da requisição muito grande." ? 413 : 500
+    const statusCode = message === "Corpo da requisicao muito grande." ? 413 : 500
 
     sendJson(response, statusCode, { error: message })
   }
